@@ -59,14 +59,31 @@ type VoiceContext struct {
 // dies without unloading the model, Ollama frees it after this time.
 const keepAlive = "30m"
 
-// Hy-MT chat format (llama.cpp's "hunyuan-dense" template). Ollama doesn't
-// apply it to these GGUFs by itself, and without it the model never sees the
-// end of its turn: answers run on until a limit, and translations take ages.
+// hyFormat is the chat format of a Hy-MT model, for a single user turn.
+// Ollama doesn't apply these templates to the GGUFs by itself, and without
+// them the model never sees the end of its turn: answers run on until a
+// limit, and translations take ages. The formats are those of the official
+// chat templates (Hy-MT3 repository, train/llama_factory_support); the BOS
+// token is added by the tokenizer.
+type hyFormat struct {
+	prefix, suffix string   // around the user's prompt
+	stops          []string // end-of-turn tokens
+}
+
 const (
 	hyUser      = "<｜hy_User｜>"
 	hyAssistant = "<｜hy_Assistant｜>"
-	hyEndOfTurn = "<｜hy_place▁holder▁no▁2｜>"
-	hyEnd       = "<｜hy_place▁holder▁no▁8｜>"
+)
+
+var (
+	// hyDense is the format of the 1.8B models.
+	hyDense = hyFormat{hyUser, hyAssistant,
+		[]string{"<｜hy_place▁holder▁no▁2｜>", "<｜hy_place▁holder▁no▁8｜>", hyUser}}
+	// hyDense7B is the format of the 7B models.
+	hyDense7B = hyFormat{"", "<|extra_0|>", []string{"<|eos|>", "<|extra_0|>"}}
+	// hyMoE is the format of the 30B-A3B models, with thinking turned off.
+	hyMoE = hyFormat{"<｜reasoning_mode｜>reasoning_effort:no_think" + hyUser, hyAssistant + "<think></think>",
+		[]string{"<｜hy_eos｜>", hyUser}}
 )
 
 // maxAnswerTokens caps every answer. A translated chat line or voice clip
@@ -75,7 +92,7 @@ const maxAnswerTokens = 256
 
 // retiredModels are former defaults. If one is still loaded when the tool
 // starts (e.g. after an unclean exit), it is unloaded to free its memory.
-var retiredModels = []string{"hf.co/blackcloud1199/qwen-translation-vi"}
+var retiredModels = []string{"hf.co/blackcloud1199/qwen-translation-vi", "hf.co/tencent/hy-mt2-1.8b-gguf"}
 
 // keepWarmEvery renews keepAlive well before it runs out.
 const keepWarmEvery = 10 * time.Minute
@@ -129,19 +146,41 @@ func (t *OllamaTranslator) isHyMT() bool {
 	return strings.Contains(strings.ToLower(t.model), "hy-mt")
 }
 
+// isHyMoE reports whether the model is a Hy-MT 30B-A3B (mixture of experts).
+func (t *OllamaTranslator) isHyMoE() bool {
+	m := strings.ToLower(t.model)
+	return strings.Contains(m, "30b") || strings.Contains(m, "a3b")
+}
+
+// hyFormat returns the chat format of a Hy-MT model, by its size.
+func (t *OllamaTranslator) hyFormat() hyFormat {
+	switch {
+	case t.isHyMoE():
+		return hyMoE
+	case strings.Contains(strings.ToLower(t.model), "-7b"):
+		return hyDense7B
+	default:
+		return hyDense
+	}
+}
+
 // prompt builds the translation prompt. Hy-MT models get the exact prompts
-// from their model card; other models get a generic instruction.
+// from the Hy-MT3 README (in Chinese when translating into Chinese, with the
+// language's Chinese name); other models get a generic instruction.
 func (t *OllamaTranslator) prompt(text, contextText string) string {
 	if t.isHyMT() {
-		switch {
-		case contextText != "":
-			return fmt.Sprintf("%s\n参考上面的信息，把下面的文本翻译成%s，注意不需要翻译上文，也不要额外解释：\n%s",
-				contextText, t.targetLang, text)
-		case LanguageCode(t.targetLang) == "zh":
-			return fmt.Sprintf("将以下文本翻译为%s，注意只需要输出翻译后的结果，不要额外解释：\n\n%s", t.targetLang, text)
-		default:
-			return fmt.Sprintf("Translate the following segment into %s, without additional explanation.\n\n%s", t.targetLang, text)
+		if LanguageCode(t.targetLang) == "zh" {
+			if contextText != "" {
+				return fmt.Sprintf("【背景信息】\n%s\n\n请结合背景信息将以下文本翻译为中文。\n\n【待翻译文本】\n%s", contextText, text)
+			}
+			return fmt.Sprintf("将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n%s", text)
 		}
+		if contextText != "" {
+			return fmt.Sprintf("[Background Information]\n%s\n\nPlease translate the following text into %s, taking the provided background information into consideration.\n\n[Source Text]\n%s",
+				contextText, t.targetLang, text)
+		}
+		return fmt.Sprintf("Translate the following text into %s. Note that you should only output the translated result without any additional explanation:\n\n%s",
+			t.targetLang, text)
 	}
 	if contextText != "" {
 		return fmt.Sprintf(`Context from recent speech (last 10 seconds):
@@ -189,12 +228,17 @@ func (t *OllamaTranslator) unloadRetired(ctx context.Context) {
 	}
 	for _, m := range ps.Models {
 		for _, old := range retiredModels {
-			name := strings.ToLower(m.Name)
-			if !strings.EqualFold(old, t.model) && (name == old || strings.HasPrefix(name, old+":")) {
+			if sameModel(m.Name, old) && !sameModel(t.model, old) {
 				unload(t.baseURL, m.Name)
 			}
 		}
 	}
+}
+
+// sameModel reports whether name is the model repo (with any tag).
+func sameModel(name, repo string) bool {
+	name, repo = strings.ToLower(name), strings.ToLower(repo)
+	return name == repo || strings.HasPrefix(name, repo+":")
 }
 
 // KeepWarm keeps the model loaded until ctx is done, so translations stay
@@ -223,9 +267,12 @@ func (t *OllamaTranslator) load(ctx context.Context) error {
 func (t *OllamaTranslator) options() map[string]any {
 	options := map[string]any{"temperature": 0.3, "num_predict": maxAnswerTokens}
 	if t.isHyMT() {
-		// sampling settings recommended on the Hy-MT2 1.8B/7B model cards
+		// sampling settings recommended in the Hy-MT3 README
 		options = map[string]any{"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05,
-			"num_predict": maxAnswerTokens, "stop": []string{hyEndOfTurn, hyEnd, hyUser}}
+			"num_predict": maxAnswerTokens, "stop": t.hyFormat().stops}
+		if t.isHyMoE() {
+			options["top_p"], options["top_k"], options["repeat_penalty"] = 1.0, 0, 1.0 // top_k 0: off
+		}
 	}
 	if t.opts.CPUOnly {
 		options["num_gpu"] = 0
@@ -245,7 +292,8 @@ func (t *OllamaTranslator) request(ctx context.Context, client *http.Client, pro
 	if prompt != "" && t.isHyMT() {
 		// send the prompt already in the model's chat format
 		r.Raw = true
-		r.Prompt = hyUser + prompt + hyAssistant
+		f := t.hyFormat()
+		r.Prompt = f.prefix + prompt + f.suffix
 	}
 	body, err := json.Marshal(r)
 	if err != nil {

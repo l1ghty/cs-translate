@@ -55,19 +55,27 @@ func TestHyMTPromptsAndOptions(t *testing.T) {
 	if !tr.isHyMT() {
 		t.Fatal("default model should be detected as Hy-MT")
 	}
-	if got, want := tr.prompt("привет", ""), "Translate the following segment into English, without additional explanation.\n\nпривет"; got != want {
+	if got, want := tr.prompt("привет", ""), "Translate the following text into English. Note that you should only output the translated result without any additional explanation:\n\nпривет"; got != want {
 		t.Errorf("prompt = %q, want %q", got, want)
 	}
-	if got := tr.prompt("rush b", "we go mid"); !strings.HasPrefix(got, "we go mid\n参考上面的信息") || !strings.HasSuffix(got, "English，注意不需要翻译上文，也不要额外解释：\nrush b") {
-		t.Errorf("context prompt = %q", got)
+	if got, want := tr.prompt("rush b", "we go mid"), "[Background Information]\nwe go mid\n\nPlease translate the following text into English, taking the provided background information into consideration.\n\n[Source Text]\nrush b"; got != want {
+		t.Errorf("context prompt = %q, want %q", got, want)
 	}
 	if o := tr.options(); o["top_k"] != 20 || o["temperature"] != 0.7 {
 		t.Errorf("options = %v", o)
 	}
 
 	zh, _ := NewOllamaTranslator(context.Background(), DefaultOllamaModel, "Chinese", Options{})
-	if got := zh.prompt("gg", ""); !strings.HasPrefix(got, "将以下文本翻译为Chinese") {
+	if got := zh.prompt("gg", ""); got != "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\ngg" {
 		t.Errorf("Chinese prompt = %q", got)
+	}
+	if got := zh.prompt("gg", "wp"); got != "【背景信息】\nwp\n\n请结合背景信息将以下文本翻译为中文。\n\n【待翻译文本】\ngg" {
+		t.Errorf("Chinese context prompt = %q", got)
+	}
+
+	moe, _ := NewOllamaTranslator(context.Background(), "hf.co/tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M", "English", Options{})
+	if o := moe.options(); o["top_p"] != 1.0 || o["top_k"] != 0 || o["repeat_penalty"] != 1.0 || o["temperature"] != 0.7 {
+		t.Errorf("30B-A3B options = %v", o)
 	}
 
 	other, _ := NewOllamaTranslator(context.Background(), "translategemma:4b", "English", Options{})
@@ -127,7 +135,7 @@ func TestHyMTUsesRawChatFormatAndStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := reqs()[0]
-	want := "<｜hy_User｜>Translate the following segment into English, without additional explanation.\n\nпривет<｜hy_Assistant｜>"
+	want := "<｜hy_User｜>Translate the following text into English. Note that you should only output the translated result without any additional explanation:\n\nпривет<｜hy_Assistant｜>"
 	if !r.Raw || r.Prompt != want {
 		t.Errorf("raw=%v prompt=%q", r.Raw, r.Prompt)
 	}
@@ -144,8 +152,25 @@ func TestHyMTUsesRawChatFormatAndStops(t *testing.T) {
 	}
 }
 
+func TestHyMTChatFormatBySize(t *testing.T) {
+	for model, want := range map[string]string{
+		"hf.co/tencent/Hy-MT3-1.8B-GGUF:Q4_K_M":    "<｜hy_User｜>P<｜hy_Assistant｜>",
+		"hf.co/tencent/Hy-MT3-7B-GGUF:Q4_K_M":      "P<|extra_0|>",
+		"hf.co/tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M": "<｜reasoning_mode｜>reasoning_effort:no_think<｜hy_User｜>P<｜hy_Assistant｜><think></think>",
+	} {
+		tr, _ := NewOllamaTranslator(context.Background(), model, "English", Options{})
+		f := tr.hyFormat()
+		if got := f.prefix + "P" + f.suffix; got != want {
+			t.Errorf("%s: prompt = %q, want %q", model, got, want)
+		}
+		if stops := tr.options()["stop"].([]string); len(stops) == 0 {
+			t.Errorf("%s: no stop strings", model)
+		}
+	}
+}
+
 func TestPreloadUnloadsRetiredDefault(t *testing.T) {
-	srv, reqs := fakeOllama(t, "hf.co/blackcloud1199/qwen-translation-vi:latest", "llama3:8b")
+	srv, reqs := fakeOllama(t, "hf.co/blackcloud1199/qwen-translation-vi:latest", "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M", "llama3:8b")
 	tr, _ := NewOllamaTranslator(context.Background(), DefaultOllamaModel, "English", Options{})
 	tr.baseURL = srv.URL
 	if err := tr.Preload(context.Background()); err != nil {
@@ -157,7 +182,19 @@ func TestPreloadUnloadsRetiredDefault(t *testing.T) {
 			unloaded = append(unloaded, r.Model)
 		}
 	}
-	if len(unloaded) != 1 || unloaded[0] != "hf.co/blackcloud1199/qwen-translation-vi:latest" {
-		t.Errorf("unloaded %v, want only the retired default", unloaded)
+	if len(unloaded) != 2 || unloaded[0] != "hf.co/blackcloud1199/qwen-translation-vi:latest" || unloaded[1] != "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M" {
+		t.Errorf("unloaded %v, want only the retired defaults", unloaded)
+	}
+}
+
+func TestPreloadKeepsRetiredDefaultInUse(t *testing.T) {
+	srv, reqs := fakeOllama(t, "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M")
+	tr, _ := NewOllamaTranslator(context.Background(), "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M", "English", Options{})
+	tr.baseURL = srv.URL
+	tr.Preload(context.Background())
+	for _, r := range reqs() {
+		if r.KeepAlive == "" { // keep_alive 0 is omitted: an unload request
+			t.Errorf("unloaded the model in use: %+v", r)
+		}
 	}
 }
